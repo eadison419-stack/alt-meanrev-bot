@@ -79,6 +79,8 @@ Demo／Lead 主动策略平仓先保留保护单，发送 `reduceOnly` 市价委
 
 登录启动与 `start_dashboards.ps1` 仅管理 8769 Lead Dashboard；8766 Demo Dashboard 不自动启动，若有临时查看需要可按 [INSTALL_WINDOWS.md](INSTALL_WINDOWS.md) 中的手动命令启动。运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_dashboards.ps1` 会在隐藏后台补启动缺失的 Lead Dashboard，已运行的正确实例保持运行。加 `-CheckOnly` 只检查。启动器核对账本模式、端口占用和返回的账户模式，不读取交易凭据或启动交易 Runner。本机配置、日志及停用方式见 [INSTALL_WINDOWS.md](INSTALL_WINDOWS.md#dashboard-登录后自动启动)。
 
+8769 Lead 账户权益图从北京时间 2026-11-18 23:00 起展示账本权益快照至最新同步点。接口最多返回 600 个采样点，覆盖全时间范围并保留每个区间的高低值，不再只显示最近 100 条。
+
 ## Lead 实盘资金与风险参数
 
 Lead 机器人新开仓的单币名义仓位不超过当前权益 60%，先按止损与费用预算计算数量，再在 3–10 倍中选择满足安全缓冲的最高杠杆。逐仓钱包保证金以入场均价乘实际数量的名义金额为基数，最低 10%（`lead_risk.min_isolated_margin_pct`），预估扣除入场费用与滑点后仍须满足下限，因此可能选择 9 倍或更低杠杆。单笔计划风险不超过权益 2%，组合风险不超过权益 4%，由本金止损风险和浮盈回吐风险构成；浮盈回吐金额按 15% 权重计入。原有总名义仓位 180%、同向 90%、最多 5 币限制继续执行。Lead 保护止损改用 `MARK_PRICE`；Demo 继续使用 `CONTRACT_PRICE`。2R 追踪仓位的时间豁免按下文规则执行。

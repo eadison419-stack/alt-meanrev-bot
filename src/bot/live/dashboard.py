@@ -21,6 +21,8 @@ from bot.live.paper import effective_max_hold_hours, runner_tail_is_exempt
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+LEAD_EQUITY_HISTORY_START = datetime(2026, 11, 18, 23, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
+EQUITY_HISTORY_SAMPLE_LIMIT = 600
 
 
 def _exchange_execution_source(mode: str) -> str | None:
@@ -42,6 +44,45 @@ def _aware_event_time(value: Any) -> datetime | None:
     except (TypeError, ValueError):
         return None
     return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+
+
+def _normalize_equity_history(points: Any, cutoff: datetime | None = None) -> list[dict[str, Any]]:
+    if not isinstance(points, list):
+        return []
+    normalized = {}
+    for point in points:
+        if not isinstance(point, dict):
+            continue
+        at = _aware_event_time(point.get("at"))
+        if at is None or (cutoff is not None and at < cutoff):
+            continue
+        try:
+            equity = float(point.get("equity"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(equity):
+            continue
+        normalized[at] = {"at": at.isoformat(), "equity": equity}
+    return [normalized[at] for at in sorted(normalized)]
+
+
+def _sample_equity_history(points: list[dict[str, Any]], limit: int = EQUITY_HISTORY_SAMPLE_LIMIT) -> list[dict[str, Any]]:
+    if len(points) <= limit:
+        return list(points)
+    bucket_count = max(1, (limit - 2) // 2)
+    interior_count = len(points) - 2
+    sampled = [points[0]]
+    for bucket_index in range(bucket_count):
+        start = 1 + interior_count * bucket_index // bucket_count
+        end = 1 + interior_count * (bucket_index + 1) // bucket_count
+        if start >= end:
+            continue
+        bucket = points[start:end]
+        minimum_index = start + min(range(len(bucket)), key=lambda index: bucket[index]["equity"])
+        maximum_index = start + max(range(len(bucket)), key=lambda index: bucket[index]["equity"])
+        sampled.extend(points[index] for index in sorted({minimum_index, maximum_index}))
+    sampled.append(points[-1])
+    return sampled
 
 
 def _latest_lead_statistics_period_start(events: list[dict[str, Any]]) -> datetime | None:
@@ -959,6 +1000,8 @@ class DashboardService:
         self._display_mfe_prices: dict[str, tuple[str, str, float]] = {}
         self._equity_history: list[dict[str, Any]] = []
         self._last_equity_history_key: str | None = None
+        self._equity_history_state_mtime_ns: int | None = None
+        self._equity_history_cutoff: datetime | None = None
         self._statistics_period_start: datetime | None = None
         self._hotlist_signature: tuple | None = None
         self._hotlist_observed_at: str | None = None
@@ -1000,6 +1043,14 @@ class DashboardService:
             exit_states[symbol] = exit_state
             self._display_mfe_prices[symbol] = (*identity, best)
 
+    def _merge_persisted_equity_history(self, state: dict[str, Any], cutoff: datetime | None) -> None:
+        self._equity_history = _normalize_equity_history(
+            [*self._equity_history,
+             *(state.get("equity_history") if isinstance(state.get("equity_history"), list) else [])],
+            cutoff,
+        )
+        self._last_equity_history_key = self._equity_history[-1]["at"] if self._equity_history else None
+
     def snapshot(self) -> dict[str, Any]:
         with self._cache_lock:
             if self._cached is not None and time.monotonic() - self._cached_at < 3:
@@ -1010,10 +1061,14 @@ class DashboardService:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
             if state.get("version") == 2:
                 statistics_period_start = _latest_lead_statistics_period_start(state.get("events", []))
-                if statistics_period_start != self._statistics_period_start:
-                    self._equity_history = []
-                    self._last_equity_history_key = None
+                history_cutoff = LEAD_EQUITY_HISTORY_START if state.get("execution_mode") == "lead_usdm" else None
+                if (statistics_period_start != self._statistics_period_start
+                        or state_stat.st_mtime_ns != self._equity_history_state_mtime_ns
+                        or history_cutoff != self._equity_history_cutoff):
                     self._statistics_period_start = statistics_period_start
+                    self._equity_history_cutoff = history_cutoff
+                    self._equity_history_state_mtime_ns = state_stat.st_mtime_ns
+                    self._merge_persisted_equity_history(state, history_cutoff)
                 if (not self._tickers_cached_at
                         or time.monotonic() - self._tickers_cached_at
                         >= MULTI_DASHBOARD_TICKER_CACHE_SECONDS):
@@ -1031,16 +1086,31 @@ class DashboardService:
                                                     state_updated_at=state_stat.st_mtime, settings=self.settings,
                                                     shadow_pool=self._shadow_pool(state))
                 history_key = self._cached.get("exchange_sync_at") or self._cached.get("state_updated_at")
-                if history_key and history_key != self._last_equity_history_key:
-                    self._equity_history.append({"at": history_key, "equity": float(self._cached["equity"])})
-                    self._equity_history = self._equity_history[-1440:]
-                    self._last_equity_history_key = history_key
+                history_time = _aware_event_time(history_key)
+                if (history_time is None and isinstance(history_key, (int, float))
+                        and not isinstance(history_key, bool) and math.isfinite(history_key)):
+                    try:
+                        history_time = datetime.fromtimestamp(history_key, tz=timezone.utc)
+                    except (OverflowError, OSError, ValueError):
+                        history_time = None
+                if (history_time is not None
+                        and (history_cutoff is None or history_time >= history_cutoff)):
+                    point = {"at": history_time.isoformat(), "equity": float(self._cached["equity"])}
+                    last_time = _aware_event_time(self._last_equity_history_key)
+                    if last_time is None or history_time > last_time:
+                        self._equity_history.append(point)
+                        self._last_equity_history_key = point["at"]
+                    elif history_time == last_time and self._equity_history:
+                        self._equity_history[-1] = point
                 signature = tuple((row.get("symbol"), row.get("rank"), row.get("hot_score"))
                                   for row in state.get("watchlist", []))
                 if signature != self._hotlist_signature:
                     self._hotlist_signature = signature
                     self._hotlist_observed_at = datetime.now(timezone.utc).isoformat()
-                self._cached["equity_history"] = list(self._equity_history)
+                self._cached["equity_history"] = _sample_equity_history(self._equity_history)
+                start_time = history_cutoff or (_aware_event_time(self._equity_history[0]["at"])
+                                                if self._equity_history else None)
+                self._cached["equity_history_start"] = start_time.isoformat() if start_time else None
                 self._cached["watchlist_updated_at"] = self._hotlist_observed_at
             else:
                 if state.get("symbol") != self.symbol:

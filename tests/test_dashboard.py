@@ -6,7 +6,14 @@ from urllib.request import Request, urlopen
 import pytest
 
 from bot.config import load_settings
-from bot.live.dashboard import DashboardService, build_multi_snapshot, build_order_snapshot, build_snapshot, serve_dashboard
+from bot.live.dashboard import (
+    DashboardService,
+    _sample_equity_history,
+    build_multi_snapshot,
+    build_order_snapshot,
+    build_snapshot,
+    serve_dashboard,
+)
 
 
 def test_dashboard_frontend_treats_lead_portfolio_as_an_exchange_account():
@@ -493,13 +500,17 @@ def test_lead_statistics_period_hides_old_trades_without_removing_archived_event
     assert json.dumps(state["events"]) == before
 
 
-def test_dashboard_equity_history_restarts_at_new_lead_statistics_period(tmp_path):
+def test_dashboard_equity_history_uses_lead_cutoff_and_survives_statistics_period_change(tmp_path):
     state_path = tmp_path / "portfolio.json"
     state = {
         "version": 2, "account_type": "multi_symbol_paper", "execution_mode": "lead_usdm",
         "execution_status": "synchronized", "initial_equity": 500.0, "cash": 500.0,
         "positions": {}, "watchlist": [], "events": [],
-        "exchange_snapshot": {"at": "2026-11-18T01:00:00+00:00", "equity": 500.0,
+        "equity_history": [
+            {"at": "2026-11-18T14:59:59+00:00", "equity": 499.0, "open_positions": 0},
+            {"at": "2026-11-18T15:00:00+00:00", "equity": 500.0, "open_positions": 0},
+        ],
+        "exchange_snapshot": {"at": "2026-11-18T15:00:00+00:00", "equity": 500.0,
                               "positions": {}, "host": "https://fapi.binance.com"},
     }
     state_path.write_text(json.dumps(state), encoding="utf-8")
@@ -510,23 +521,44 @@ def test_dashboard_equity_history_restarts_at_new_lead_statistics_period(tmp_pat
 
     service = DashboardService(state_path, None, FakeExchange(), load_settings(env_file=None))
     first = service.snapshot()
-    state["exchange_snapshot"].update(at="2026-11-18T01:00:30+00:00", equity=501.0)
+    state["equity_history"].append(
+        {"at": "2026-11-18T15:00:30+00:00", "equity": 501.0, "open_positions": 0}
+    )
+    state["exchange_snapshot"].update(at="2026-11-18T15:00:30+00:00", equity=501.0)
     state_path.write_text(json.dumps(state), encoding="utf-8")
     service._cached_at = 0
     second = service.snapshot()
-    assert len(second["equity_history"]) == 2
 
     state["events"].append({"event": "lead_statistics_period_started",
-                            "at": "2026-11-18T01:01:00+00:00", "initial_equity": 500.0})
-    state["exchange_snapshot"].update(at="2026-11-18T01:01:00+00:00", equity=500.0)
+                            "at": "2026-11-18T15:01:00+00:00", "initial_equity": 500.0})
+    state["equity_history"].append(
+        {"at": "2026-11-18T15:01:30+00:00", "equity": 502.0, "open_positions": 0}
+    )
+    state["exchange_snapshot"].update(at="2026-11-18T15:01:30+00:00", equity=502.0)
     state_path.write_text(json.dumps(state), encoding="utf-8")
     service._cached_at = 0
     third = service.snapshot()
 
     assert len(first["equity_history"]) == 1
     assert len(second["equity_history"]) == 2
-    assert len(third["equity_history"]) == 1
-    assert third["equity_history"][0]["equity"] == 500.0
+    assert len(third["equity_history"]) == 3
+    assert third["equity_history"][0]["at"] == "2026-11-18T15:00:00+00:00"
+    assert third["equity_history"][-1]["equity"] == 502.0
+    assert third["equity_history_start"] == "2026-11-18T15:00:00+00:00"
+
+
+def test_equity_history_sampling_preserves_full_range_and_extrema():
+    points = [{"at": str(index), "equity": float(100 + index % 10)} for index in range(2000)]
+    points[523]["equity"] = -50.0
+    points[1501]["equity"] = 5000.0
+
+    sampled = _sample_equity_history(points)
+
+    assert len(sampled) == 600
+    assert sampled[0] == points[0]
+    assert sampled[-1] == points[-1]
+    assert points[523] in sampled
+    assert points[1501] in sampled
 
 
 def test_multi_dashboard_snapshot_shows_ranked_signals_and_shared_equity():
