@@ -1378,7 +1378,7 @@ class DemoExecutionService:
 
         live = self._position(symbol)
         if live is None:
-            return {"status": "filled_then_flat", "orderId": str(order.get("orderId"))}
+            return self._inspect_flat_entry_attempt(attempt, order, rows)
         step, _, _ = self._market_rules(symbol)
         tolerance = max(step, filled * 1e-8, 1e-12)
         if (live["side"] != attempt["side"]
@@ -1436,6 +1436,131 @@ class DemoExecutionService:
             "capital_safety": safety, "order_submitted_at": attempt["submitted_at"],
         }}
 
+    def _inspect_flat_entry_attempt(self, attempt, order, rows, trades=None):
+        """Reconcile a filled-and-flat entry from exchange evidence; never resend."""
+        symbol = attempt["symbol"]
+        market_id = self.exchange.market(symbol)["id"]
+        filled = _number(order.get("executedQty"))
+        if trades is None:
+            trades = self.exchange.fapiPrivateGetUserTrades({
+                "symbol": market_id, "orderId": str(order["orderId"]), "limit": 1000,
+            })
+        if not isinstance(trades, list) or len(trades) >= 1000:
+            return {"status": "trades_unconfirmed"}
+        trades = [row for row in trades if str(row.get("orderId")) == str(order["orderId"])]
+        if (filled <= 0 or not trades
+                or not math.isclose(math.fsum(_number(row.get("qty")) for row in trades),
+                                    filled, rel_tol=1e-8, abs_tol=1e-12)):
+            return {"status": "trades_unconfirmed"}
+        # Flat is not evidence that no entry happened. Its close and PnL must
+        # be reconciled before cooldown / repeated-loss gates can be trusted.
+        # Resolve only a complete, quantity-matched close with no active stop
+        # left behind; otherwise keep the attempt unresolved.
+        active_stops = [row for row in rows
+                        if str(row.get("algoStatus") or "").upper() == "NEW"
+                        and str(row.get("orderType") or "").upper() == "STOP_MARKET"]
+        if active_stops:
+            return {"status": "protection_unconfirmed"}
+        try:
+            entry_rows = []
+            entry_trade_ids = set()
+            expected_trade_side = "BUY" if attempt["side"] == "long" else "SELL"
+            for row in trades:
+                trade_id = str(row["id"])
+                quantity = float(row["qty"])
+                price = float(row["price"])
+                timestamp = int(row["time"])
+                commission = float(row["commission"])
+                if (not trade_id or trade_id in entry_trade_ids
+                        or row.get("symbol") != market_id
+                        or str(row.get("side") or "").upper() != expected_trade_side
+                        or str(row.get("positionSide") or "BOTH").upper() != "BOTH"
+                        or not all(math.isfinite(value) for value in
+                            (quantity, price, commission))
+                        or quantity <= 0 or price <= 0 or timestamp <= 0):
+                    raise ValueError("invalid entry trade")
+                entry_trade_ids.add(trade_id)
+                entry_rows.append((quantity, price, commission,
+                                   str(row.get("commissionAsset") or ""), timestamp))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return {"status": "trades_unconfirmed"}
+        entry_notional = math.fsum(quantity * price
+                                   for quantity, price, *_ in entry_rows)
+        entry_average = entry_notional / filled if entry_notional > 0 else 0.0
+        opened_at = datetime.fromtimestamp(
+            min(row[4] for row in entry_rows) / 1000, timezone.utc,
+        )
+        observed_at = _utc_now()
+        end_ms = int(min(observed_at, opened_at + timedelta(days=7)).timestamp() * 1000)
+        history = self.exchange.fapiPrivateGetUserTrades({
+            "symbol": market_id, "startTime": int(opened_at.timestamp() * 1000),
+            "endTime": end_ms, "limit": 1000,
+        })
+        if not isinstance(history, list) or len(history) >= 1000:
+            return {"status": "filled_then_flat", "reason": "close_history_incomplete"}
+        # Stop at this exact entry's first complete close. Later round trips
+        # must neither block its recovery nor contribute their PnL to it.
+        remaining = Decimal(0)
+        seen_entries = set()
+        seen_history = set()
+        close_at = None
+        try:
+            for row in sorted(history, key=lambda item: (int(item["time"]), int(item["id"]))):
+                trade_id = str(row["id"])
+                timestamp = int(row["time"])
+                amount = Decimal(str(row["qty"]))
+                trade_side = str(row.get("side") or "").upper()
+                if (trade_id in seen_history or not amount.is_finite() or amount <= 0
+                        or row.get("symbol") != market_id
+                        or str(row.get("positionSide") or "BOTH").upper() != "BOTH"
+                        or not int(opened_at.timestamp() * 1000) <= timestamp <= end_ms
+                        or trade_side not in {"BUY", "SELL"}):
+                    raise ValueError("invalid cycle trade")
+                seen_history.add(trade_id)
+                if trade_side == expected_trade_side:
+                    if (trade_id not in entry_trade_ids
+                            or str(row.get("orderId")) != str(order["orderId"])):
+                        raise ValueError("overlapping entry cycle")
+                    seen_entries.add(trade_id)
+                    remaining += amount
+                else:
+                    remaining -= amount
+                    if remaining < 0:
+                        raise ValueError("close crosses entry quantity")
+                    if remaining == 0:
+                        if seen_entries != entry_trade_ids:
+                            raise ValueError("entry fills span multiple cycles")
+                        close_at = datetime.fromtimestamp(timestamp / 1000, timezone.utc)
+                        break
+        except (KeyError, TypeError, ValueError, ArithmeticError, OverflowError):
+            return {"status": "filled_then_flat", "reason": "close_cycle_unconfirmed"}
+        if close_at is None:
+            return {"status": "filled_then_flat", "reason": "close_quantity_unconfirmed"}
+        close_fill = self.resolve_exchange_flat_close_fill(
+            symbol, Side(attempt["side"]), opened_at, close_at, filled,
+        )
+        if close_fill is None:
+            return {"status": "filled_then_flat", "orderId": str(order["orderId"])}
+        entry_fee = (math.fsum(row[2] for row in entry_rows)
+                     if all(row[3] == "USDT" for row in entry_rows) else None)
+        entry_fill = {
+            "id": str(order["orderId"]), "clientOrderId": attempt["clientOrderId"],
+            "filled": filled, "average": entry_average,
+            "fee_cost": entry_fee, "trade_data_verified": True,
+            "closed_at": opened_at.isoformat(),
+        }
+        return {
+            "status": "closed", "orderId": str(order["orderId"]),
+            "result": {"entry_fill": entry_fill, "close_fill": close_fill},
+            "evidence": {
+                "entry_trade_count": len(entry_rows),
+                "entry_quantity": filled,
+                "close_order_ids": close_fill["order_ids"],
+                "close_quantity": close_fill["quantity"],
+                "closed_at": close_fill["closed_at"],
+            },
+        }
+
     def inspect_entry_attempt(self, attempt: dict[str, Any]) -> dict[str, Any]:
         """Read-only recovery by the exact saved order identity; never resend."""
         if attempt.get("order_type") == "limit":
@@ -1472,68 +1597,7 @@ class DemoExecutionService:
         if not trades or abs(sum(_number(row.get("qty")) for row in trades) - filled) > tolerance:
             return {"status": "trades_unconfirmed"}
         if live is None:
-            # Flat is not evidence that no entry happened. Its close and PnL must
-            # be reconciled before cooldown / repeated-loss gates can be trusted.
-            # Resolve only a complete, quantity-matched close with no active stop
-            # left behind; otherwise keep the attempt unresolved.
-            active_stops = [row for row in rows
-                            if str(row.get("algoStatus") or "").upper() == "NEW"
-                            and str(row.get("orderType") or "").upper() == "STOP_MARKET"]
-            if active_stops:
-                return {"status": "protection_unconfirmed"}
-            try:
-                entry_rows = []
-                entry_trade_ids = set()
-                expected_trade_side = "BUY" if attempt["side"] == "long" else "SELL"
-                for row in trades:
-                    trade_id = str(row["id"])
-                    quantity = float(row["qty"])
-                    price = float(row["price"])
-                    timestamp = int(row["time"])
-                    commission = float(row["commission"])
-                    if (not trade_id or trade_id in entry_trade_ids
-                            or row.get("symbol") != market_id
-                            or str(row.get("side") or "").upper() != expected_trade_side
-                            or str(row.get("positionSide") or "BOTH").upper() != "BOTH"
-                            or not all(math.isfinite(value) for value in
-                                (quantity, price, commission))
-                            or quantity <= 0 or price <= 0 or timestamp <= 0):
-                        raise ValueError("invalid entry trade")
-                    entry_trade_ids.add(trade_id)
-                    entry_rows.append((quantity, price, commission,
-                                       str(row.get("commissionAsset") or ""), timestamp))
-            except (KeyError, TypeError, ValueError, OverflowError):
-                return {"status": "trades_unconfirmed"}
-            entry_notional = math.fsum(quantity * price
-                                       for quantity, price, *_ in entry_rows)
-            entry_average = entry_notional / filled if entry_notional > 0 else 0.0
-            opened_at = datetime.fromtimestamp(
-                min(row[4] for row in entry_rows) / 1000, timezone.utc,
-            )
-            close_fill = self.resolve_exchange_flat_close_fill(
-                symbol, Side(attempt["side"]), opened_at, _utc_now(), filled,
-            )
-            if close_fill is None:
-                return {"status": "filled_then_flat", "orderId": str(order["orderId"])}
-            entry_fee = (math.fsum(row[2] for row in entry_rows)
-                         if all(row[3] == "USDT" for row in entry_rows) else None)
-            entry_fill = {
-                "id": str(order["orderId"]), "clientOrderId": attempt["clientOrderId"],
-                "filled": filled, "average": entry_average,
-                "fee_cost": entry_fee, "trade_data_verified": True,
-                "closed_at": opened_at.isoformat(),
-            }
-            return {
-                "status": "closed", "orderId": str(order["orderId"]),
-                "result": {"entry_fill": entry_fill, "close_fill": close_fill},
-                "evidence": {
-                    "entry_trade_count": len(entry_rows),
-                    "entry_quantity": filled,
-                    "close_order_ids": close_fill["order_ids"],
-                    "close_quantity": close_fill["quantity"],
-                    "closed_at": close_fill["closed_at"],
-                },
-            }
+            return self._inspect_flat_entry_attempt(attempt, order, rows, trades)
         if live["side"] != attempt["side"] or abs(live["quantity"] - filled) > tolerance:
             return {"status": "position_mismatch"}
         stops = [row for row in rows if self._is_bot_reduce_stop(row)

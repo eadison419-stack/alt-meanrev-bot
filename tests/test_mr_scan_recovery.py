@@ -302,7 +302,8 @@ def recovery_env():
                      "realizedPnl": "0", "time": int(NOW.timestamp()*1000)}
             if params.get("orderId") is not None:
                 return [entry]
-            return [entry, *getattr(self, "close_trades", [])]
+            return [row for row in [entry, *getattr(self, "close_trades", [])]
+                    if params.get("startTime", 0) <= row["time"] <= params.get("endTime", float("inf"))]
 
         def fapiPrivateGetIncome(self, params):
             return []
@@ -359,11 +360,18 @@ def test_ambiguous_recovery_never_assumes_no_fill_or_resends(recovery_env, case,
     assert mr_scan.unresolved_attempts(state)[0]["reconciliation"]["status"] == reason
 
 
+@pytest.mark.parametrize("order_type", ["market", "limit"])
+@pytest.mark.parametrize("later_round_trip", [False, True])
 def test_flat_entry_with_verified_full_close_is_recorded_and_resolved(recovery_env, tmp_path,
-                                                                       monkeypatch):
+                                                                    monkeypatch, order_type,
+                                                                    later_round_trip):
     monkeypatch.setattr("bot.execution._utc_now", lambda: NOW + timedelta(minutes=1))
     monkeypatch.setattr(runner, "_utc_now", lambda: NOW + timedelta(minutes=1))
     state, client, service = recovery_env
+    state.mr_entry_attempts["mrb_fixed"].update(
+        order_type=order_type, expires_at=(NOW + timedelta(hours=3)).isoformat(),
+    )
+    client.order = {**client.order, "type": order_type.upper()}
     client.live = None
     client.stops = []
     client.close_trades = [{
@@ -372,6 +380,15 @@ def test_flat_entry_with_verified_full_close_is_recorded_and_resolved(recovery_e
         "commission": "0.01", "commissionAsset": "USDT", "realizedPnl": "3",
         "time": int((NOW + timedelta(seconds=5)).timestamp()*1000),
     }]
+    if later_round_trip:
+        client.close_trades.extend([
+            {**client.close_trades[0], "id": 112, "orderId": 14, "side": "BUY",
+             "qty": "4", "time": int((NOW + timedelta(seconds=10)).timestamp()*1000)},
+            {**client.close_trades[0], "id": 113, "orderId": 15,
+             "qty": "4", "time": int((NOW + timedelta(seconds=15)).timestamp()*1000)},
+        ])
+        state.portfolio.last_exit_at[FIRST] = NOW + timedelta(seconds=15)
+        state.portfolio.last_exit_category[FIRST] = "stop_loss"
     save = lambda: state.save(tmp_path / "state.json")
 
     assert runner._reconcile_pending_entries(service, state, save)
@@ -388,9 +405,39 @@ def test_flat_entry_with_verified_full_close_is_recorded_and_resolved(recovery_e
     assert closes[0]["net_pnl"] == pytest.approx(2.94)
     assert closes[0]["pnl_recorded"] is True
     assert closes[0]["strategy_sample_eligible"] is False
-    assert state.portfolio.last_exit_at[FIRST] == NOW + timedelta(seconds=5)
-    assert runner._reconcile_pending_entries(service, state, save)
-    assert len([e for e in state.events if e.get("action") == "CLOSE"]) == 1
+    assert state.portfolio.last_exit_at[FIRST] == NOW + timedelta(seconds=15 if later_round_trip else 5)
+    if later_round_trip:
+        assert state.portfolio.last_exit_category[FIRST] == "stop_loss"
+    restored = MultiPaperState.load(tmp_path / "state.json")
+    assert runner._reconcile_pending_entries(service, restored, None)
+    assert len([e for e in restored.events if e.get("action") == "CLOSE"]) == 1
+
+
+@pytest.mark.parametrize("case", ["partial_close", "crosses_zero", "overlap", "duplicate"])
+def test_flat_entry_unconfirmed_close_cannot_unlock_adoption(recovery_env, monkeypatch, case):
+    monkeypatch.setattr("bot.execution._utc_now", lambda: NOW + timedelta(minutes=1))
+    state, client, service = recovery_env
+    client.live = None
+    client.stops = []
+    close = {
+        "id": 111, "orderId": 13, "symbol": "FIRSTUSDT", "side": "SELL",
+        "positionSide": "BOTH", "qty": "1", "price": "101",
+        "commission": "0.01", "commissionAsset": "USDT", "realizedPnl": "3",
+        "time": int((NOW + timedelta(seconds=5)).timestamp()*1000),
+    }
+    client.close_trades = [close]
+    if case == "partial_close":
+        close["qty"] = "0.5"
+    elif case == "crosses_zero":
+        close["qty"] = "2"
+    elif case == "overlap":
+        client.close_trades.append({**close, "id": 112, "orderId": 14, "side": "BUY",
+                                    "time": int((NOW + timedelta(seconds=1)).timestamp()*1000)})
+    else:
+        client.close_trades = [{**close, "qty": "0.5"}, {**close, "qty": "0.5"}]
+    assert not runner._reconcile_pending_entries(service, state, None)
+    assert mr_scan.unresolved_attempts(state)
+    assert not any(event.get("action") in {"OPEN", "CLOSE"} for event in state.events)
 
 
 def test_flat_entry_with_active_stop_stays_unresolved(recovery_env, monkeypatch):
@@ -407,6 +454,24 @@ def test_flat_entry_with_active_stop_stays_unresolved(recovery_env, monkeypatch)
     assert not runner._reconcile_pending_entries(service, state, None)
     assert mr_scan.unresolved_attempts(state)[0]["reconciliation"]["status"] == "protection_unconfirmed"
     assert not any(event.get("action") == "CLOSE" for event in state.events)
+
+
+def test_flat_entry_requires_verified_funding_before_unlocking(recovery_env, monkeypatch):
+    monkeypatch.setattr("bot.execution._utc_now", lambda: NOW + timedelta(minutes=1))
+    state, client, service = recovery_env
+    client.live = None
+    client.stops = []
+    client.close_trades = [{
+        "id": 111, "orderId": 13, "symbol": "FIRSTUSDT", "side": "SELL",
+        "positionSide": "BOTH", "qty": "1", "price": "101",
+        "commission": "0.01", "commissionAsset": "USDT", "realizedPnl": "3",
+        "time": int((NOW + timedelta(seconds=5)).timestamp()*1000),
+    }]
+    monkeypatch.setattr(service, "funding_fee", lambda *args: None)
+    assert not runner._reconcile_pending_entries(service, state, None)
+    assert mr_scan.unresolved_attempts(state)[0]["reconciliation"]["status"] == "flat_trade_recording_unverified"
+    assert not any(event.get("action") in {"OPEN", "CLOSE"} for event in state.events)
+    assert not state.entry_costs
 
 
 @pytest.fixture

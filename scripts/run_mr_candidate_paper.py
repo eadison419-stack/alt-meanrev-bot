@@ -3851,6 +3851,8 @@ def _record_flat_entry_reconciliation(execution, state, attempt, result, reconci
         return False
     finally:
         state.entry_costs.pop(symbol, None)
+    if net is None:
+        return False
     observations = _demo_trade_observations(
         state, position, closed_at=closed_at, reconciled_at=reconciled_at,
     )
@@ -3879,11 +3881,13 @@ def _record_flat_entry_reconciliation(execution, state, attempt, result, reconci
             **observations,
         },
     ])
-    state.portfolio.last_exit_at[symbol] = closed_at
-    state.portfolio.last_exit_source[symbol] = MEAN_REVERSION
-    state.portfolio.last_exit_category[symbol] = _mr_exit_category(
-        "exchange_flat_reconciled", net,
-    )
+    previous_exit = state.portfolio.last_exit_at.get(symbol)
+    if previous_exit is None or closed_at > previous_exit:
+        state.portfolio.last_exit_at[symbol] = closed_at
+        state.portfolio.last_exit_source[symbol] = MEAN_REVERSION
+        state.portfolio.last_exit_category[symbol] = _mr_exit_category(
+            "exchange_flat_reconciled", net,
+        )
     return True
 
 
