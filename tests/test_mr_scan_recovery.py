@@ -296,8 +296,16 @@ def recovery_env():
             return self.stops
 
         def fapiPrivateGetUserTrades(self, params):
-            return [{"orderId": 12, "qty": "1", "commission": "0.05", "commissionAsset": "USDT",
-                     "time": int(NOW.timestamp()*1000)}]
+            entry = {"id": 110, "orderId": 12, "symbol": "FIRSTUSDT", "side": "BUY",
+                     "positionSide": "BOTH", "qty": "1", "price": "98",
+                     "commission": "0.05", "commissionAsset": "USDT",
+                     "realizedPnl": "0", "time": int(NOW.timestamp()*1000)}
+            if params.get("orderId") is not None:
+                return [entry]
+            return [entry, *getattr(self, "close_trades", [])]
+
+        def fapiPrivateGetIncome(self, params):
+            return []
 
     client = Client()
     service = DemoExecutionService(client, load_settings(env_file=None))
@@ -340,6 +348,8 @@ def test_ambiguous_recovery_never_assumes_no_fill_or_resends(recovery_env, case,
     state, client, service = recovery_env
     if case in {"flat", "not_found"}:
         client.live = None
+    if case == "flat":
+        client.stops = []
     if case == "not_found":
         client.query_error = ccxt.OrderNotFound("missing")
     if case == "no_stop":
@@ -347,6 +357,56 @@ def test_ambiguous_recovery_never_assumes_no_fill_or_resends(recovery_env, case,
     assert not runner._reconcile_pending_entries(service, state, lambda: state.save(tmp_path / "state.json"))
     assert not state.portfolio.positions
     assert mr_scan.unresolved_attempts(state)[0]["reconciliation"]["status"] == reason
+
+
+def test_flat_entry_with_verified_full_close_is_recorded_and_resolved(recovery_env, tmp_path,
+                                                                       monkeypatch):
+    monkeypatch.setattr("bot.execution._utc_now", lambda: NOW + timedelta(minutes=1))
+    monkeypatch.setattr(runner, "_utc_now", lambda: NOW + timedelta(minutes=1))
+    state, client, service = recovery_env
+    client.live = None
+    client.stops = []
+    client.close_trades = [{
+        "id": 111, "orderId": 13, "symbol": "FIRSTUSDT", "side": "SELL",
+        "positionSide": "BOTH", "qty": "1", "price": "101",
+        "commission": "0.01", "commissionAsset": "USDT", "realizedPnl": "3",
+        "time": int((NOW + timedelta(seconds=5)).timestamp()*1000),
+    }]
+    save = lambda: state.save(tmp_path / "state.json")
+
+    assert runner._reconcile_pending_entries(service, state, save)
+    assert not mr_scan.unresolved_attempts(state)
+    assert state.mr_entry_attempts["mrb_fixed"]["status"] == "closed"
+    assert not state.portfolio.positions
+    opens = [e for e in state.events if e.get("event") == "paper_fill" and e.get("action") == "OPEN"]
+    closes = [e for e in state.events if e.get("event") == "paper_fill" and e.get("action") == "CLOSE"]
+    assert len(opens) == len(closes) == 1
+    assert opens[0]["price"] == 98 and opens[0]["fee"] == pytest.approx(.05)
+    assert closes[0]["price"] == 101 and closes[0]["gross_pnl"] == pytest.approx(3)
+    assert closes[0]["fees"] == pytest.approx(.06)
+    assert closes[0]["funding_paid"] == 0
+    assert closes[0]["net_pnl"] == pytest.approx(2.94)
+    assert closes[0]["pnl_recorded"] is True
+    assert closes[0]["strategy_sample_eligible"] is False
+    assert state.portfolio.last_exit_at[FIRST] == NOW + timedelta(seconds=5)
+    assert runner._reconcile_pending_entries(service, state, save)
+    assert len([e for e in state.events if e.get("action") == "CLOSE"]) == 1
+
+
+def test_flat_entry_with_active_stop_stays_unresolved(recovery_env, monkeypatch):
+    monkeypatch.setattr("bot.execution._utc_now", lambda: NOW + timedelta(minutes=1))
+    state, client, service = recovery_env
+    client.live = None
+    client.close_trades = [{
+        "id": 111, "orderId": 13, "symbol": "FIRSTUSDT", "side": "SELL",
+        "positionSide": "BOTH", "qty": "1", "price": "101",
+        "commission": "0.01", "commissionAsset": "USDT", "realizedPnl": "3",
+        "time": int((NOW + timedelta(seconds=5)).timestamp()*1000),
+    }]
+
+    assert not runner._reconcile_pending_entries(service, state, None)
+    assert mr_scan.unresolved_attempts(state)[0]["reconciliation"]["status"] == "protection_unconfirmed"
+    assert not any(event.get("action") == "CLOSE" for event in state.events)
 
 
 @pytest.fixture

@@ -3799,6 +3799,94 @@ def _update_market_risk(exchange, state, settings, now) -> MarketRiskAssessment:
     return assessment
 
 
+def _record_flat_entry_reconciliation(execution, state, attempt, result, reconciled_at):
+    entry_fill = result.get("entry_fill") if isinstance(result, dict) else None
+    close_fill = result.get("close_fill") if isinstance(result, dict) else None
+    if not isinstance(entry_fill, dict) or not isinstance(close_fill, dict):
+        return False
+    symbol = attempt.get("symbol")
+    opened_at = _verified_fill_timestamp(entry_fill)
+    closed_at = _verified_fill_timestamp(close_fill)
+    quantity = _finite_pnl_value(entry_fill.get("filled"))
+    entry_price = _finite_pnl_value(entry_fill.get("average"))
+    close_quantity = _finite_pnl_value(close_fill.get("quantity"))
+    close_price = _finite_pnl_value(close_fill.get("average"))
+    gross = _finite_pnl_value(close_fill.get("gross_pnl"))
+    exit_fee = _finite_pnl_value(close_fill.get("exit_fee"))
+    order_ids = close_fill.get("order_ids")
+    try:
+        stop_price = float(attempt["stop_price"])
+        side = Side(attempt["side"])
+        if (not symbol or symbol in state.portfolio.positions or symbol in state.entry_costs
+                or symbol in state.exit_management_by_symbol
+                or symbol in state.exchange_orders_by_symbol
+                or opened_at is None or closed_at is None or closed_at < opened_at
+                or quantity is None or quantity <= 0 or entry_price is None or entry_price <= 0
+                or close_quantity is None or not math.isclose(close_quantity, quantity,
+                                                              rel_tol=1e-8, abs_tol=1e-12)
+                or close_price is None or close_price <= 0 or gross is None
+                or exit_fee is None or not math.isfinite(stop_price) or stop_price <= 0
+                or not isinstance(order_ids, list) or not order_ids
+                or any(not str(order_id) for order_id in order_ids)):
+            return False
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+    reason = str(attempt.get("reason") or "entry_reconciled")
+    regime = str(attempt.get("regime") or "UNKNOWN")
+    position = Position(symbol, side, quantity, entry_price, stop_price,
+                        opened_at, reason, regime, MEAN_REVERSION)
+    entry_fee = _finite_pnl_value(entry_fill.get("fee_cost"))
+    if entry_fee is not None:
+        state.entry_costs[symbol] = {"entry_fee": entry_fee}
+    close_for_accounting = {
+        **close_fill, "filled": close_quantity, "average": close_price,
+        "realized_pnl": gross, "fee_cost": exit_fee, "closed_at": closed_at.isoformat(),
+    }
+    try:
+        gross, fees, funding, net = _demo_close_values(
+            execution, state, position, close_for_accounting, closed_at,
+        )
+    except Exception:
+        return False
+    finally:
+        state.entry_costs.pop(symbol, None)
+    observations = _demo_trade_observations(
+        state, position, closed_at=closed_at, reconciled_at=reconciled_at,
+    )
+    state.events.extend([
+        {
+            "event": "paper_fill", "action": "OPEN", "symbol": symbol,
+            "side": side.value, "at": opened_at.isoformat(), "quantity": quantity,
+            "price": entry_price, "reason": reason, "source": MEAN_REVERSION,
+            "fee": entry_fee, "orderId": entry_fill.get("id"),
+            "clientOrderId": entry_fill.get("clientOrderId"),
+            "execution_source": _execution_source(state),
+            "reconciled_after_flat": True,
+        },
+        {
+            "event": "paper_fill", "action": "CLOSE", "symbol": symbol,
+            "side": side.value, "at": closed_at.isoformat(),
+            "reason": "exchange_flat_reconciled", "quantity": close_quantity,
+            "price": close_price, "gross_pnl": gross, "fees": fees,
+            "funding_paid": funding, "net_pnl": net,
+            "pnl_recorded": net is not None, "source": MEAN_REVERSION,
+            "execution_source": _execution_source(state),
+            "orderId": str(order_ids[0]) if len(order_ids) == 1 else None,
+            "close_order_ids": [str(order_id) for order_id in order_ids],
+            "strategy_sample_eligible": False,
+            "sample_exclusion_reason": "exit_context_unavailable",
+            **observations,
+        },
+    ])
+    state.portfolio.last_exit_at[symbol] = closed_at
+    state.portfolio.last_exit_source[symbol] = MEAN_REVERSION
+    state.portfolio.last_exit_category[symbol] = _mr_exit_category(
+        "exchange_flat_reconciled", net,
+    )
+    return True
+
+
 def _reconcile_pending_entries(execution, state, checkpoint):
     for attempt in mr_scan.unresolved_attempts(state):
         try:
@@ -3833,6 +3921,13 @@ def _reconcile_pending_entries(execution, state, checkpoint):
             attempt["status"] = "not_filled"
         elif status == "pending":
             attempt["status"] = "limit_pending"
+        elif status == "closed" and symbol not in state.portfolio.positions:
+            if _record_flat_entry_reconciliation(
+                    execution, state, attempt, report.get("result"), _utc_now()):
+                attempt["status"] = "closed"
+                attempt["result"] = report["result"]
+            else:
+                status = "flat_trade_recording_unverified"
         reconciliation = {"status": status, "error": report.get("error")}
         for field in ("reason", "evidence"):
             if field in report:
@@ -3848,7 +3943,7 @@ def _reconcile_pending_entries(execution, state, checkpoint):
             logger.warning("MR entry reconciliation symbol={} status={} error={}",
                            symbol, status, report.get("error"))
         scan = state.mr_entry_scan
-        if scan.get("bar") == attempt["bar"] and attempt["status"] in {"completed", "not_filled"}:
+        if scan.get("bar") == attempt["bar"] and attempt["status"] in {"completed", "not_filled", "closed"}:
             mr_scan.outcome(state, scan, symbol, "reconciled", _utc_now(),
                             side=attempt["side"], order_may_have_been_sent=True)
         mr_scan.checkpoint(checkpoint)
