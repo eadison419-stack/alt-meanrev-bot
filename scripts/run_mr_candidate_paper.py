@@ -332,7 +332,7 @@ def _execution_label(execution, state=None):
 
 
 def _record_max_hold_waiver(state, symbol, position, meta, held_hours, now, regular_limit):
-    if (held_hours < regular_limit or not meta.get("trailing_started")
+    if (regular_limit <= 0 or held_hours < regular_limit or not meta.get("trailing_started")
             or meta.get("max_hold_waiver_logged")):
         return False
     state.events.append({

@@ -1371,6 +1371,7 @@ def test_local_candidate_runner_ratchets_stop_without_mutating_frozen_position()
 @pytest.mark.parametrize("best_low,exempt", [(97.0, False), (96.0, True)])
 def test_local_24h_exit_only_waives_after_2r_trailing(best_low, exempt):
     settings, state, symbol, one_hour, now = _short_exit_fixture()
+    settings.exits.max_hold_bars = 24
     state.portfolio.positions[symbol] = replace(
         state.portfolio.positions[symbol], opened_at=now - timedelta(hours=25),
     )
@@ -1393,6 +1394,25 @@ def test_local_24h_exit_only_waives_after_2r_trailing(best_low, exempt):
         assert close["reason"] == "max_hold_24h"
 
 
+@pytest.mark.parametrize("is_demo", [False, True])
+@pytest.mark.parametrize("trailing_started", [False, True])
+def test_disabled_max_hold_never_closes_or_logs_a_waiver(monkeypatch, is_demo, trailing_started):
+    settings, state, symbol, _frame, now = _short_exit_fixture(is_demo=is_demo)
+    assert settings.exits.max_hold_bars == 0
+    position = replace(state.portfolio.positions[symbol], opened_at=now - timedelta(days=10))
+    state.portfolio.positions[symbol] = position
+    state.exit_management_by_symbol[symbol]["trailing_started"] = trailing_started
+    calls = []
+    monkeypatch.setattr(runner, "_close_position", lambda *args, **kwargs: calls.append(args))
+
+    assert not runner._apply_max_hold_exit(
+        is_demo, None, state, symbol, position, 100.0, now, settings, 0.0, 0.0,
+    )
+    assert not calls
+    assert state.portfolio.positions[symbol] is position
+    assert not any(event.get("event") == "max_hold_24h_waived_trailing" for event in state.events)
+
+
 @pytest.mark.parametrize("quote,stop_update_succeeds,exempt", [
     (99.0, True, False),
     (96.0, True, True),
@@ -1402,6 +1422,7 @@ def test_demo_24h_exit_requires_2r_and_protected_trailing_stop(
     monkeypatch, quote, stop_update_succeeds, exempt,
 ):
     settings, state, symbol, _frame, fixture_now = _short_exit_fixture(is_demo=True)
+    settings.exits.max_hold_bars = 24
     now = fixture_now + timedelta(hours=25)
     state.portfolio.positions[symbol] = replace(
         state.portfolio.positions[symbol], opened_at=now - timedelta(hours=25),

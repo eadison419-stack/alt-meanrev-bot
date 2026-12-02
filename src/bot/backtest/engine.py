@@ -561,7 +561,7 @@ def run_backtest(
                 signal = Signal(None, Action.CLOSE, time_exit_reason, 1.0)
         if invalidation_reason is not None and active is not None:
             signal = Signal(active.position.side, Action.CLOSE, invalidation_reason, 1.0)
-        if (active is not None
+        if (active is not None and settings.exits.max_hold_bars > 0
                 and close_time - pd.Timestamp(active.position.opened_at) >= pd.Timedelta(settings.exits.max_hold_bars, unit="h")
                 and signal.action is not Action.CLOSE):
             signal = Signal(active.position.side, Action.CLOSE, "max_hold_24h", 1.0)

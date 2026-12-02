@@ -1172,7 +1172,7 @@ def run_portfolio_backtest(
                     "range_low": float(signal_range_low) if signal_range_low is not None and np.isfinite(signal_range_low) else None,
                     "range_high": float(signal_range_high) if signal_range_high is not None and np.isfinite(signal_range_high) else None,
                 })
-            if (symbol in active and not (enable_trend_routing
+            if (settings.exits.max_hold_bars > 0 and symbol in active and not (enable_trend_routing
                                           and active[symbol].position.source == TREND)
                     and close_time - pd.Timestamp(active[symbol].position.opened_at)
                     >= pd.Timedelta(settings.exits.max_hold_bars, unit="h")

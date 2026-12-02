@@ -149,7 +149,7 @@ class Exits(Section):
     no_progress_bars: Count
     no_progress_min_atr: Positive
     no_progress_action: Literal["close"]
-    max_hold_bars: Count
+    max_hold_bars: NonNegativeCount
     runner_max_hold_bars: NonNegativeCount
     startup_stale_exit: bool
 

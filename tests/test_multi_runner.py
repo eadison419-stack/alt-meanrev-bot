@@ -615,7 +615,8 @@ def test_exchange_inconsistency_blocks_new_entries_until_synchronized():
     assert runner._entry_allowed("AAA/USDT:USDT") is True
 
 
-def test_startup_closes_exchange_confirmed_stale_position_with_reduce_only_intent(monkeypatch):
+@pytest.mark.parametrize("max_hold_bars", [0, 24])
+def test_startup_closes_exchange_confirmed_stale_position_with_reduce_only_intent(monkeypatch, max_hold_bars):
     symbol = "AAA/USDT:USDT"
     now = datetime(2026, 1, 6, 12, tzinfo=timezone.utc)
     opened = now - timedelta(hours=25)
@@ -638,8 +639,15 @@ def test_startup_closes_exchange_confirmed_stale_position_with_reduce_only_inten
             return {"available_usdt": 5_000.0, "positions": {}}
 
     execution = StartupExecution()
-    runner = MultiPaperRunner(FakeExchange(int(now.timestamp() * 1000)), load_settings(env_file=None), state,
+    settings = load_settings(env_file=None)
+    settings.exits.max_hold_bars = max_hold_bars
+    runner = MultiPaperRunner(FakeExchange(int(now.timestamp() * 1000)), settings, state,
                               execution=execution)
+    if max_hold_bars == 0:
+        assert runner._close_startup_stale_positions(now, {symbol: {"last": 101.0}}) is False
+        assert not execution.close_calls
+        assert symbol in state.portfolio.positions
+        return
     assert runner._close_startup_stale_positions(now, {symbol: {"last": 101.0}}) is True
     assert execution.close_calls == [(Side.LONG, None, "startup_stale_exit")]
     intent = next(event for event in state.events if event.get("event") == "order_intent")
@@ -782,6 +790,7 @@ def test_demo_cycle_audits_active_stops_and_clears_only_resolved_audit_lock(monk
 
 def test_runner_checks_max_hold_on_regular_poll_without_waiting_for_next_hour(monkeypatch):
     settings = load_settings(env_file=None)
+    settings.exits.max_hold_bars = 24
     now = datetime(2026, 1, 5, 11, 0, 10, tzinfo=timezone.utc)
     symbol = "AAA/USDT:USDT"
     hour_key = pd.Timestamp(now.replace(minute=0, second=0, microsecond=0)).isoformat()

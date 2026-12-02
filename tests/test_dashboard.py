@@ -609,6 +609,7 @@ def test_multi_dashboard_snapshot_shows_ranked_signals_and_shared_equity():
     assert data["positions"][0]["exit_management"]["max_hold_due"] is False
     assert data["protective_stop_audit"]["status"] == "verified"
     assert data["time_exit_policy"]["enabled"] is False
+    assert data["time_exit_policy"]["max_hold_bars"] == 0
     assert data["watchlist"][1]["action"] == "OPEN"
     assert data["watchlist"][1]["side"] == "short"
     assert data["watchlist"][0]["quote_volume_24h"] == 51_000_000

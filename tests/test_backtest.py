@@ -281,6 +281,18 @@ def test_fixed_exit_policy_remains_default_and_invalid_policy_is_rejected(monkey
         )
 
 
+@pytest.mark.parametrize("limit,expected_reason", [(0, "backtest_end"), (1, "max_hold_24h")])
+def test_maximum_hold_zero_disables_instead_of_immediately_closing(monkeypatch, limit, expected_reason):
+    bars_1h = patch_strategy(monkeypatch, close_index=None)
+    _, bars_4h, funding = synthetic_data()
+    settings = load_settings(env_file=None)
+    settings.exits.max_hold_bars = limit
+    settings.stops.use_structure_stop = False
+    settings.stops.move_to_breakeven_atr = 100.0
+    result = engine.run_backtest("ADA/USDT:USDT", bars_1h, bars_4h, funding, settings)
+    assert result.trades[0].exit_reason == expected_reason
+
+
 def test_time_managed_policy_uses_12h_stagnation_exit(monkeypatch):
     bars_1h = patch_strategy(monkeypatch, close_index=None)
     bars_1h.loc[bars_1h.index[25], ["open", "high", "low", "close"]] = [100.0, 100.5, 99.5, 100.0]

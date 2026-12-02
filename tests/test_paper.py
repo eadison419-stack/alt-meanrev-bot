@@ -1024,6 +1024,7 @@ def test_max_hold_exempts_only_persisted_2r_trailing_positions(
     monkeypatch, exit_state, expected_close,
 ):
     settings = load_settings(env_file=None)
+    settings.exits.max_hold_bars = 24
     opened_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
     account = PaperAccount(symbol="ADA/USDT:USDT")
     position = Position(account.symbol, Side.LONG, 1.0, 100.0, 95.0,
@@ -1120,6 +1121,7 @@ def test_entry_structure_break_closes_with_side_specific_reason(
     stop, entry_regime, live_regime, reason,
 ):
     settings = load_settings(env_file=None)
+    settings.exits.max_hold_bars = 24
     account = PaperAccount(symbol="ADA/USDT:USDT")
     opened_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
     position = Position(account.symbol, side, 1.0, 100.0, stop, opened_at, "entry", entry_regime.value)

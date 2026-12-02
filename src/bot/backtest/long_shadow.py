@@ -156,7 +156,8 @@ def _simulate_one(signal: dict, confirm_time: pd.Timestamp, entry_raw: float,
                                           timestamp=close_time.to_pydatetime())
                 if sig.action is Action.CLOSE:
                     reason = sig.reason
-        if reason is None and held_hours >= settings.exits.max_hold_bars:
+        if (reason is None and settings.exits.max_hold_bars > 0
+                and held_hours >= settings.exits.max_hold_bars):
             reason = "max_hold_24h"
         if reason:
             pending_exit = reason

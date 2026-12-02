@@ -104,7 +104,7 @@ exits:
   no_progress_bars: 6
   no_progress_min_atr: 0.4
   no_progress_action: close
-  max_hold_bars: 24
+  max_hold_bars: 0 # 0 disables the maximum holding-time exit
   runner_max_hold_bars: 0
   startup_stale_exit: true
 

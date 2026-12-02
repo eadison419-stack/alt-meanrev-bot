@@ -26,6 +26,7 @@ from test_vsb import AT, SYMBOL, candidate, frames
 def mr_snapshot(module, monkeypatch, mode):
     """Same input cases run against the frozen runner and the current runner."""
     cfg = load_settings(env_file=None).model_copy(update={"vsb_execution_mode": mode})
+    cfg.exits.max_hold_bars = 24  # Preserve the frozen oracle's original policy.
     monkeypatch.setattr(module, "_utc_now", lambda: AT + timedelta(seconds=1))
     monkeypatch.setattr(module, "evaluate_time_filter", lambda *a, **kw: TimeFilterFlags(True, True, False, False))
     monkeypatch.setattr(module, "squeeze_context", lambda f: dict(squeeze_on=False, squeeze_released=False,
@@ -72,6 +73,7 @@ def mr_snapshot(module, monkeypatch, mode):
     for kind in ("mid", "fade", "structure", "no_progress", "hold"):
         cfg0, state, symbol, one, now = _short_exit_fixture(is_demo=True)
         cfg0 = cfg0.model_copy(update={"vsb_execution_mode": mode})
+        cfg0.exits.max_hold_bars = 24  # The exit oracle also freezes the original cap.
         meta = state.exit_management_by_symbol[symbol]
         position = state.portfolio.positions[symbol]
         state.portfolio.positions[symbol] = replace(position, regime=Regime.HIGH.value)
@@ -303,9 +305,10 @@ def test_pool_is_always_exclusive_and_disabled_never_routes_vsb(monkeypatch, mod
         assert not (mode == "DISABLED" and tag == "VSB")
 
 
-@pytest.mark.parametrize("outcome", ["false_breakout", "no_progress", "hold"])
+@pytest.mark.parametrize("outcome", ["false_breakout", "no_progress", "hold", "hold_disabled"])
 def test_shadow_hourly_exits_and_counters_are_durable(monkeypatch, tmp_path, outcome):
     result, _, cfg, one, _ = candidate(monkeypatch)
+    cfg.exits.max_hold_bars = 24 if outcome == "hold" else 0
     shadow = VsbShadowLedger(tmp_path / "shadow.json", cfg)
     shadow.offer(result, result[3], AT + timedelta(seconds=1), 0., "NORMAL")
     if outcome == "false_breakout":
@@ -326,6 +329,9 @@ def test_shadow_hourly_exits_and_counters_are_durable(monkeypatch, tmp_path, out
         p = shadow.state.portfolio.positions[SYMBOL]
         at = AT + timedelta(hours=25)
         shadow.tick({SYMBOL: (p.entry_price, at)}, at)
-        assert shadow.state.events[-1]["reason"] == "max_hold_24h"
+        if outcome == "hold":
+            assert shadow.state.events[-1]["reason"] == "max_hold_24h"
+        else:
+            assert SYMBOL in shadow.state.portfolio.positions
     restored = VsbShadowLedger(shadow.path, cfg)
-    assert not restored.state.portfolio.positions
+    assert bool(restored.state.portfolio.positions) is (outcome == "hold_disabled")

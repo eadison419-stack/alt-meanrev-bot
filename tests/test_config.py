@@ -26,7 +26,7 @@ def test_smoke_and_settings_import():
     assert settings.runtime.binance_testnet is True
     assert settings.pyramiding.enabled is False
     assert loaded.exits.no_progress_bars == 6
-    assert loaded.exits.max_hold_bars == 24
+    assert loaded.exits.max_hold_bars == 0
     assert loaded.exits.runner_max_hold_bars == 0
     assert loaded.lead_risk.max_portfolio_stop_risk_pct == 0.04
     assert loaded.lead_risk.giveback_risk_weight == 0.15
@@ -98,6 +98,7 @@ def test_config_path_sources(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("update", [
     lambda data: data["regime"].update(low_pct=0.9),
+    lambda data: data["exits"].update(max_hold_bars=-1),
     lambda data: data["signals"].update(stop_atr_mult=0),
     lambda data: data["short_entry"].update(higher_highs_lookback_4h=1),
     lambda data: data["risk"].update(daily_drawdown_halt_pct=-1),
