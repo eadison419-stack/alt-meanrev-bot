@@ -731,26 +731,53 @@ def build_multi_snapshot(state: dict[str, Any], *, tickers: dict[str, dict], mar
                          if _event_is_in_statistics_period(event, statistics_period_start)]
     exchange_snapshot = state.get("exchange_snapshot", {}) if exchange_mode else {}
     exchange_positions = exchange_snapshot.get("positions", {})
+    verified_management = set()
     if exchange_mode:
         display_positions = {}
         for symbol, live in exchange_positions.items():
             local = state.get("positions", {}).get(symbol, {})
+            orders = state.get("exchange_orders_by_symbol", {}).get(symbol, {})
+            audit = state.get("protective_stop_audit") or {}
+            isolated = (audit.get("scope") == "manual_position_change"
+                        and symbol not in audit.get("blocked_symbols", []))
+            audit_at = _aware_event_time(audit.get("unaffected_verified_at") if isolated else audit.get("at"))
+            snapshot_at = _aware_event_time(exchange_snapshot.get("at"))
+            try:
+                same_position = (local.get("side") == live["side"]
+                    and math.isclose(float(local["quantity"]), float(live["quantity"]), rel_tol=1e-8)
+                    and math.isclose(float(local["entry_price"]), float(live["entry_price"]), rel_tol=1e-6))
+                stop = orders.get("stop") or {}
+                protected = (bool(stop.get("id")) and float(stop["stop_price"]) > 0
+                    and math.isclose(float(stop["amount"]), float(live["quantity"]), rel_tol=1e-8))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                same_position = protected = False
+            ready = (same_position and protected and not orders.get("close_attempt")
+                and (state.get("execution_status") == "synchronized" or isolated)
+                and (isolated or (audit.get("status") == "verified" and audit.get("mismatch_count") == 0))
+                and audit_at is not None and 0 <= (now - audit_at).total_seconds() <= (60 if isolated else 300)
+                and snapshot_at is not None and 0 <= (now - snapshot_at).total_seconds() <= 90)
+            if ready:
+                verified_management.add(symbol)
             display_positions[symbol] = {
-                **local, "symbol": symbol, "side": live["side"], "quantity": live["quantity"],
+                **(local if ready else {}), "symbol": symbol, "side": live["side"], "quantity": live["quantity"],
                 "entry_price": live["entry_price"], "exchange_unrealized_pnl": live["unrealized_pnl"],
                 "margin_mode": live.get("margin_mode"), "exchange_leverage": live.get("leverage"),
                 "exchange_initial_margin": live.get("initial_margin"),
-                "reason": local.get("reason", "external_exchange_position"),
-                "regime": local.get("regime", "EXTERNAL"),
-                "opened_at": local.get("opened_at"),
+                "exchange_liquidation_price": live.get("liquidation_price"),
+                "exchange_position_info": live.get("info") or {},
+                "reason": local.get("reason", "external_exchange_position") if ready else "position_management_unverified",
+                "regime": local.get("regime", "EXTERNAL") if ready else "EXTERNAL",
+                "opened_at": local.get("opened_at") if ready else None,
             }
     else:
         display_positions = state.get("positions", {})
     positions = []
     unrealized = 0.0
     for symbol, raw in display_positions.items():
-        exit_state = exit_states.get(symbol) or {}
+        exit_state = (exit_states.get(symbol) or {}) if not exchange_mode or symbol in verified_management else {}
         raw_stop = exit_state.get("protective_stop", raw.get("stop_price"))
+        if exchange_mode and symbol in verified_management:
+            raw_stop = state["exchange_orders_by_symbol"][symbol]["stop"]["stop_price"]
         stop_price = float(raw_stop) if raw_stop is not None else None
         ticker = tickers.get(symbol) or {}
         raw_price = ticker.get("last") or ticker.get("close")
@@ -772,6 +799,19 @@ def build_multi_snapshot(state: dict[str, Any], *, tickers: dict[str, dict], mar
         if allocated and denominator > 0:
             liq = (qty * entry - allocated - maintenance_amount) / denominator if raw["side"] == "long" else (qty * entry + allocated + maintenance_amount) / denominator
         maintenance = max(0.0, qty * float(price) * mmr - maintenance_amount) if price is not None else None
+        isolated_margin = allocated if margin_value is not None else None
+        if exchange_mode:
+            info = raw["exchange_position_info"]
+            def exchange_number(value):
+                try:
+                    number = float(value)
+                    return number if math.isfinite(number) and number >= 0 else None
+                except (TypeError, ValueError, OverflowError):
+                    return None
+            liq = exchange_number(raw.get("exchange_liquidation_price")) or None
+            maintenance = exchange_number(info.get("maintMargin"))
+            isolated_margin = (exchange_number(info.get("isolatedWallet"))
+                               if raw.get("margin_mode") == "isolated" else None)
         tail_exempt = runner_tail_is_exempt(
             raw["side"], float(raw["entry_price"]), raw.get("stop_price"), exit_state, settings.exits,
         )
@@ -782,6 +822,7 @@ def build_multi_snapshot(state: dict[str, Any], *, tickers: dict[str, dict], mar
             "symbol": symbol, "side": raw["side"], "quantity": float(raw["quantity"]),
             "entry_price": float(raw["entry_price"]), "stop_price": stop_price,
             "profit_protection": bool(exit_state.get("enabled", False)),
+            "protection_verified": symbol in verified_management if exchange_mode else stop_price is not None,
             "reason": raw["reason"], "opened_at": raw["opened_at"], "price": price,
             "unrealized_pnl": pnl,
             "price_source": "Binance 最新成交价" if raw_price is not None else "最近可用行情",
@@ -789,7 +830,8 @@ def build_multi_snapshot(state: dict[str, Any], *, tickers: dict[str, dict], mar
                           if exchange_mode else "本机行情估算",
             "pnl_updated_at": exchange_snapshot.get("at") if exchange_mode else now.isoformat(),
             "margin_mode": raw.get("margin_mode") or ("isolated" if margin_value is not None else "legacy"),
-            "isolated_margin": allocated if margin_value is not None else None,
+            "isolated_margin": isolated_margin,
+            "initial_margin": allocated if margin_value is not None else None,
             "margin_source": ("Binance Lead Portfolio 快照" if lead_mode else "Binance Demo 交易所快照")
                              if exchange_mode else "本地 Paper 账本",
             "margin_updated_at": exchange_snapshot.get("at") if exchange_mode else now.isoformat(),
@@ -908,6 +950,10 @@ def build_multi_snapshot(state: dict[str, Any], *, tickers: dict[str, dict], mar
         position["management_observation"] = _position_management_observation(
             position, watch_by_symbol.get(position["symbol"]), settings
         )
+        if exchange_mode and position["symbol"] not in verified_management:
+            position["management_observation"].update(
+                protection_status="持仓管理／保护止损待核验",
+                advice=["当前仓位未通过保护核验，止损与持仓计时暂不展示，请核对交易所实际保护单。"])
     visible_events = []
     for event in reversed(events[-30:]):
         visible_events.append({key: event.get(key) for key in (

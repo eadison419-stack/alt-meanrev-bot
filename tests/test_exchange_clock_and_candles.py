@@ -214,6 +214,43 @@ def test_parallel_candles_use_distinct_clients_and_preserve_request_identity():
     assert all(c.closed for c in clients)
 
 
+def test_completed_candle_batch_does_not_repeat_slow_monitor_for_each_result(monkeypatch):
+    from concurrent.futures import Future
+    reader = CandleBatchReader(None, lambda: NOW)
+    requests = [(str(i), '1h', 60) for i in range(80)]
+    def completed(_read, request, *args):
+        future = Future()
+        future.set_result(list(request))
+        return future
+    monkeypatch.setattr(reader.pool, 'submit', completed)
+    monitor_calls = []
+    try:
+        result = reader.read_many(requests, NOW + timedelta(seconds=5), monitor=lambda: monitor_calls.append(1))
+        assert len(monitor_calls) <= 1
+        assert all(result[key] == list(key) for key in requests)
+    finally:
+        reader.close()
+
+
+def test_monitor_consuming_deadline_cancels_queued_candle_reads(monkeypatch):
+    from concurrent.futures import Future
+    clock = [NOW]
+    reader = CandleBatchReader(None, lambda: clock[0])
+    queued = []
+    def unfinished(*args):
+        future = Future()
+        queued.append(future)
+        return future
+    monkeypatch.setattr(reader.pool, 'submit', unfinished)
+    def monitor(): clock[0] += timedelta(seconds=2)
+    try:
+        result = reader.read_many([('A', '1h', 60)], NOW + timedelta(seconds=1), monitor=monitor)
+        assert isinstance(result[('A', '1h', 60)], ccxt.RequestTimeout)
+        assert all(f.cancelled() for f in queued)
+    finally:
+        reader.close()
+
+
 def test_expired_read_budget_starts_no_request():
     reader = CandleBatchReader(None, lambda: NOW, factory=lambda: pytest.fail('expired request started'))
     try:

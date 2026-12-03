@@ -26,6 +26,62 @@ def test_dashboard_frontend_treats_lead_portfolio_as_an_exchange_account():
     assert "x.trailing_started?'2R追踪已启动'" in html
 
 
+@pytest.mark.parametrize("same_entry,status,audit_age", [(False, "close_reconciliation_required", 0),
+    (True, "close_reconciliation_required", 0), (True, "synchronized", 301)])
+def test_exchange_dashboard_hides_stale_cycle_and_unverified_protection(same_entry, status, audit_age):
+    now = datetime(2026, 12, 3, 8, 17, tzinfo=timezone.utc)
+    symbol = "ETH/USDT:USDT"
+    state = {"version": 2, "account_type": "multi_symbol_paper", "execution_mode": "lead_usdm",
+        "execution_status": status, "initial_equity": 1000, "cash": 1000,
+        "positions": {symbol: {"side": "long", "quantity": 5, "entry_price": 1579.31 if same_entry else 1678.45,
+            "stop_price": 1649.11, "opened_at": "2026-12-02T16:52:11.820000+00:00", "reason": "manual_position_adopted"}},
+        "exchange_snapshot": {"at": now.isoformat(), "equity": 2900, "positions": {symbol: {
+            "side": "long", "quantity": 5, "entry_price": 1579.31, "unrealized_pnl": -6.65,
+            "margin_mode": "cross", "initial_margin": 394.495, "liquidation_price": 999.02446145,
+            "info": {"maintMargin": "31.5596"}}}},
+        "exit_management_by_symbol": {symbol: {"enabled": True, "protective_stop": 1649.11}},
+        "exchange_orders_by_symbol": {symbol: {"stop": {"id": "old", "amount": 5, "stop_price": 1649.11}}},
+        "protective_stop_audit": {"status": "verified", "mismatch_count": 0,
+            "at": (now - timedelta(seconds=audit_age)).isoformat()}, "events": [], "watchlist": []}
+    if status == "close_reconciliation_required":
+        state["exchange_orders_by_symbol"][symbol]["close_attempt"] = {"status": "submitted"}
+    before = json.dumps(state)
+    data = build_multi_snapshot(state, tickers={symbol: {"last": 1577.98}},
+        settings=load_settings(env_file=None), now=now)
+    p = data["positions"][0]
+    assert p["stop_price"] is None and p["stop_net_if_closed"] is None
+    assert p["opened_at"] is None and p["profit_protection"] is False
+    assert p["time_observation"]["initial_risk"] is None
+    assert p["liquidation_price_estimate"] == 999.02446145
+    assert p["initial_margin"] == 394.495 and p["isolated_margin"] is None
+    assert p["maintenance_margin"] == 31.5596
+    assert json.dumps(state) == before
+
+
+@pytest.mark.parametrize("margin_mode,liquidation", [("cross", 0), ("cross", 999.02), ("isolated", 1200)])
+def test_exchange_dashboard_uses_verified_stop_and_actual_liquidation(margin_mode, liquidation):
+    now = datetime(2026, 12, 3, 8, 17, tzinfo=timezone.utc)
+    symbol = "ETH/USDT:USDT"
+    state = {"version": 2, "account_type": "multi_symbol_paper", "execution_mode": "lead_usdm",
+        "execution_status": "synchronized", "initial_equity": 1000, "cash": 1000,
+        "positions": {symbol: {"side": "long", "quantity": 5, "entry_price": 1579.31,
+            "stop_price": 1557.02, "opened_at": "2026-12-03T08:05:01+00:00", "reason": "manual_position_adopted"}},
+        "exchange_snapshot": {"at": now.isoformat(), "equity": 2900, "positions": {symbol: {
+            "side": "long", "quantity": 5, "entry_price": 1579.31, "unrealized_pnl": -6.65,
+            "margin_mode": margin_mode, "initial_margin": 394.495, "liquidation_price": liquidation,
+            "info": {"isolatedWallet": "800"}}}},
+        "exit_management_by_symbol": {symbol: {"enabled": True, "protective_stop": 1649.11}},
+        "exchange_orders_by_symbol": {symbol: {"stop": {"id": "new", "amount": 5, "stop_price": 1557.02}}},
+        "protective_stop_audit": {"status": "verified", "mismatch_count": 0, "at": now.isoformat()},
+        "events": [], "watchlist": []}
+    p = build_multi_snapshot(state, tickers={symbol: {"last": 1577.98}},
+        settings=load_settings(env_file=None), now=now)["positions"][0]
+    assert p["stop_price"] == 1557.02 and p["protection_verified"] is True
+    assert p["stop_net_if_closed"] < 0 and p["opened_at"] == "2026-12-03T08:05:01+00:00"
+    assert p["liquidation_price_estimate"] == (liquidation or None)
+    assert p["isolated_margin"] == (800 if margin_mode == "isolated" else None)
+
+
 def structure_pool_state():
     symbol = "AAA/USDT:USDT"
     row = {"symbol": symbol, "rank": 1, "side": "short", "daily_direction": "short",

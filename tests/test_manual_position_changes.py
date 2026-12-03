@@ -316,6 +316,73 @@ def managed_state(monkeypatch, rows, observed, *, original=None, quote=120, entr
     return state, Execution(), now
 
 
+@pytest.mark.parametrize("new_side,new_price", [(None, None), ("long", 100), ("long", 80), ("short", 110)])
+def test_pending_close_recovers_completed_cycle_and_reopen_once(monkeypatch, tmp_path, new_side, new_price):
+    rows = [trade(1, "BUY", 2, 100), trade(2, "SELL", 2, 95)]
+    observed = expected(new_side, 2, new_price) if new_side else None
+    if new_side:
+        rows.append(trade(3, "BUY" if new_side == "long" else "SELL", 2, new_price))
+    state, service, now = managed_state(monkeypatch, rows, observed)
+    state.exchange_orders_by_symbol[SYMBOL]["close_attempt"] = {
+        "side": "long", "opened_at": OPENED.isoformat(), "status": "submitted",
+        "quantity": 2, "clientOrderId": "missing-close", "reason": "long_structure_invalid"}
+    service.close = lambda *args, **kwargs: pytest.fail("verified completed cycle must never submit or re-query a close")
+    closed_at = OPENED + timedelta(minutes=1)
+    service.resolve_protective_stop_algo_fill = lambda *args: {
+        "quantity": 2, "closed_at": closed_at.isoformat(), "order_id": "stop-fill", "algo_id": "old"}
+    def prepare(_execution, symbol, live, at, *, recovered, **kwargs):
+        side = Side(recovered["side"])
+        stop = new_price - 5 if side is Side.LONG else new_price + 5
+        new = Position(symbol, side, 2, new_price, stop, recovered["opened_at"], "manual_position_adopted", "MID")
+        return new, {"id": "new-cycle-stop", "amount": 2, "stop_price": stop}, recovered, 2, new_price-4, new_price+4, new_price, now
+    monkeypatch.setattr(runner, "_prepare_lead_manual_position", prepare)
+    assert runner._demo_sync_stopped(service, state, now)
+    closes = [e for e in state.events if e.get("action") == "CLOSE"]
+    assert len(closes) == 1 and closes[0]["reason"] == "protective_stop_exchange_algo"
+    assert closes[0]["closed_at"] == closed_at.isoformat()
+    assert closes[0]["net_pnl"] == pytest.approx(-10 - .2 - .19 - .05)
+    if new_side:
+        assert state.portfolio.positions[SYMBOL].opened_at == OPENED + timedelta(minutes=2)
+        assert state.exchange_orders_by_symbol[SYMBOL]["stop"]["id"] == "new-cycle-stop"
+        assert "close_attempt" not in state.exchange_orders_by_symbol[SYMBOL]
+        assert state.exit_management_by_symbol[SYMBOL]["trailing_started"] is False
+    else:
+        assert SYMBOL not in state.portfolio.positions
+    path = tmp_path / "ledger.json"
+    state.save(path)
+    recovered_state = MultiPaperState.load(path)
+    assert runner._demo_sync_stopped(service, recovered_state, now)
+    assert len([e for e in recovered_state.events if e.get("action") == "CLOSE"]) == 1
+
+
+def test_pending_close_without_completed_cycle_remains_lookup_only(monkeypatch):
+    from ccxt import OrderNotFound
+    rows = [trade(1, "BUY", 2, 100), trade(2, "SELL", 1, 95)]
+    state, service, now = managed_state(monkeypatch, rows, expected(quantity=1))
+    state.exchange_orders_by_symbol[SYMBOL]["close_attempt"] = {
+        "side": "long", "opened_at": OPENED.isoformat(), "status": "submitted"}
+    def unresolved(*args, **kwargs): raise OrderNotFound("offline")
+    service.close = unresolved
+    assert not runner._demo_sync_stopped(service, state, now)
+    assert state.execution_status == "close_reconciliation_required"
+    assert state.portfolio.positions[SYMBOL].quantity == 2
+    assert not [e for e in state.events if e.get("action") == "CLOSE"]
+
+
+def test_pending_close_reopen_with_unverified_protection_keeps_account_isolated(monkeypatch):
+    rows = [trade(1, "BUY", 2, 100), trade(2, "SELL", 2, 95), trade(3, "BUY", 2, 80)]
+    state, service, now = managed_state(monkeypatch, rows, expected(price=80))
+    state.exchange_orders_by_symbol[SYMBOL]["close_attempt"] = {
+        "side": "long", "opened_at": OPENED.isoformat(), "status": "submitted"}
+    def unavailable(*args, **kwargs): raise RuntimeError("new_cycle_stop_unverified")
+    monkeypatch.setattr(runner, "_prepare_lead_manual_position", unavailable)
+    assert not runner._demo_sync_stopped(service, state, now)
+    assert state.execution_status == "inconsistent"
+    assert state.protective_stop_audit["blocked_symbols"] == [SYMBOL]
+    assert not [e for e in state.events if e.get("action") == "CLOSE"]
+    assert state.portfolio.positions[SYMBOL].entry_price == 100
+
+
 def test_runner_updates_add_and_preserves_management_progress(monkeypatch):
     rows = [trade(1, "BUY", 2, 100), trade(2, "BUY", 1, 110)]
     state, service, now = managed_state(monkeypatch, rows, expected(quantity=3, price=310 / 3))

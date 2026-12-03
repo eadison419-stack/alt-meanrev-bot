@@ -1767,27 +1767,33 @@ def _demo_sync_stopped(execution, state, at):
             order_data = state.exchange_orders_by_symbol.get(symbol, {})
             stop = order_data.get("stop") if isinstance(order_data, dict) else None
             strategy_fill = None
+            close_error = None
             if order_data.get("close_attempt"):
                 try:
                     result = execution.close(position, stop=stop,
                                              reason=order_data["close_attempt"].get("reason"))
                     strategy_fill = result.get("fill")
                 except Exception as exc:
-                    state.execution_status = "close_reconciliation_required"
-                    state.inconsistencies = [f"close reconciliation required for {symbol}"]
-                    logger.warning("Flat close reconciliation pending for {}: {}", symbol, type(exc).__name__)
-                    return False
+                    close_error = type(exc).__name__
             stop_fill = None
             resolver = getattr(execution, "resolve_protective_stop_algo_fill", None)
             if callable(resolver):
                 try:
                     stop_fill = resolver(symbol, stop, position.quantity)
+                    stop_at = _verified_fill_timestamp(stop_fill) if stop_fill else None
+                    if stop_fill and (stop_at is None or not position.opened_at <= stop_at <= at):
+                        stop_fill = None
                 except Exception as exc:
                     logger.warning("Cannot verify {} stop fill for {}: {}",
                                    _execution_label(execution, state), symbol, type(exc).__name__)
             external_fill = None
             if stop_fill is None and strategy_fill is None:
                 external_fill = _resolve_exchange_flat_close_fill(execution, state, position, at)
+            if close_error and stop_fill is None and external_fill is None:
+                state.execution_status = "close_reconciliation_required"
+                state.inconsistencies = [f"close reconciliation required for {symbol}"]
+                logger.warning("Flat close reconciliation pending for {}: {}", symbol, close_error)
+                return False
             try:
                 cleanup = getattr(execution, "cancel_saved_stop_if_open", None)
                 if callable(cleanup):
@@ -1824,7 +1830,7 @@ def _demo_sync_stopped(execution, state, at):
             state.entry_costs.pop(symbol, None)
             close_attempt = order_data.get("close_attempt") or {}
             reason = ("protective_stop_exchange_algo" if stop_fill else
-                      close_attempt["reason"] if (strategy_fill or external_fill) and close_attempt.get("reason") else
+                      close_attempt["reason"] if strategy_fill and close_attempt.get("reason") else
                       "external_close_exchange_trades_verified" if external_fill else
                       "exchange_flat_unverified")
             state.portfolio.last_exit_at[symbol] = closed_at
@@ -2214,8 +2220,12 @@ def _sync_lead_position_changes(execution, state, snapshot, at):
     pending = {row["symbol"] for row in mr_scan.unresolved_attempts(state)}
     for symbol, position in list(state.portfolio.positions.items()):
         orders = state.exchange_orders_by_symbol.get(symbol, {})
-        if symbol in pending or orders.get("close_attempt"):
-            continue  # Existing durable bot order reconciliation owns these fills.
+        if symbol in pending:
+            continue  # Entry recovery owns fills until the entry identity is verified.
+        close_attempt = orders.get("close_attempt")
+        if close_attempt and (close_attempt.get("side") != position.side.value
+                or close_attempt.get("opened_at") != position.opened_at.isoformat()):
+            continue  # Exact-order recovery owns any attempt without this cycle's identity.
         meta = state.exit_management_by_symbol.setdefault(symbol, {})
         expected = snapshot["positions"].get(symbol)
         cursor = meta.get("manual_sync")
@@ -2225,6 +2235,9 @@ def _sync_lead_position_changes(execution, state, snapshot, at):
                 position, expected, at=at, cursor=cursor,
                 entry_fee=(state.entry_costs.get(symbol) or {}).get("entry_fee"),
             )
+            if close_attempt:
+                if not plan["closed_cycles"]:
+                    continue  # An uncompleted original cycle still belongs to close recovery.
             prepared = None
             basis_updates = {}
             remaining = plan["remaining"]
@@ -2279,6 +2292,7 @@ def _sync_lead_position_changes(execution, state, snapshot, at):
             for index, cycle in enumerate(plan["closed_cycles"]):
                 totals = dict(cycle)
                 reason = "external_close_exchange_trades_verified"
+                stop_fill = None
                 resolver = getattr(execution, "resolve_protective_stop_algo_fill", None)
                 if index == 0 and callable(resolver):
                     try:
@@ -2287,6 +2301,11 @@ def _sync_lead_position_changes(execution, state, snapshot, at):
                             reason = "protective_stop_exchange_algo"
                     except Exception:
                         pass  # Fills are verified; an unavailable stop lookup cannot invent ownership.
+                if index == 0 and reason != "protective_stop_exchange_algo" and close_attempt:
+                    fill = close_attempt.get("fill") or {}
+                    if (_verified_fill_timestamp(fill) == _aware_datetime(cycle["closed_at"])
+                            and math.isclose(float(fill.get("filled", 0)), cycle["quantity"], rel_tol=1e-8)):
+                        reason = close_attempt.get("reason") or reason
                 if index == 0:
                     for key in ("gross_pnl", "fees", "quantity", "notional"):
                         totals[key] += previous_realized.get(key, 0.0)
@@ -2308,6 +2327,8 @@ def _sync_lead_position_changes(execution, state, snapshot, at):
                     "pnl_recorded": net is not None, "source": MEAN_REVERSION,
                     "execution_source": _execution_source(state), "strategy_sample_eligible": False,
                     "sample_exclusion_reason": "manual_position_changed",
+                    "orderId": stop_fill.get("order_id") if reason == "protective_stop_exchange_algo" else None,
+                    "algoId": stop_fill.get("algo_id") if reason == "protective_stop_exchange_algo" else None,
                 })
                 state.portfolio.last_exit_at[symbol] = _aware_datetime(cycle["closed_at"])
                 state.portfolio.last_exit_category[symbol] = _mr_exit_category(reason, net)
@@ -2354,6 +2375,8 @@ def _sync_lead_position_changes(execution, state, snapshot, at):
             if plan["changes"]:
                 _invalidate_demo_stop_audit(state)
         except Exception as exc:
+            if close_attempt and stage == "fills":
+                continue  # Incomplete replay cannot supersede exact-order close recovery.
             reason = _manual_sync_error(exc)
             if meta.get("manual_sync_error") != (stage, reason):
                 state.events.append({"event": "manual_position_change_blocked", "at": at.isoformat(),
@@ -2601,7 +2624,7 @@ def _manage_demo_positions(exchange, execution, state, settings, now, fee_rate, 
             position.side, price, meta.get("structure_low"), meta.get("structure_high"),
             entry_atr, current_stop,
             buffer_atr=settings.exits.structure_invalid_buffer_atr,
-        )
+        ) if settings.exits.structure_invalid_enabled else None
         if quote_exit is not None:
             reason, invalid_price = quote_exit
             state.events.append({
@@ -4619,7 +4642,7 @@ def _evaluate_exits(state, execution, is_demo, one_hour, regimes, settings,
             continue
 
         # 4. structure invalid
-        if structure_invalid_triggered(side, current_close, meta.get("structure_low"),
+        if exits.structure_invalid_enabled and structure_invalid_triggered(side, current_close, meta.get("structure_low"),
                                        meta.get("structure_high"), entry_atr,
                                        buffer_atr=exits.structure_invalid_buffer_atr):
             reason = "long_structure_invalid" if side is Side.LONG else "short_structure_invalid"
@@ -4659,6 +4682,8 @@ def _evaluate_exits(state, execution, is_demo, one_hour, regimes, settings,
         if is_vsb:
             fade_event.update(triggered=False, decision="skipped", skip_reason="vsb_strategy_exempt",
                               reason="vsb_regime_fade_exempt", strategy_tag="VSB")
+        elif not exits.regime_fade_enabled:
+            fade_event.update(triggered=False, decision="skipped", skip_reason="regime_fade_disabled")
         state.events.append(fade_event)
         logger.info("Regime fade evaluation {}", fade_event)
         if fade_event["triggered"]:
@@ -5700,7 +5725,6 @@ def main() -> int:
             if (not force and monotonic_now - last_position_monitor_at
                     < DEMO_POSITION_MONITOR_POLL_SECONDS):
                 return False
-            last_position_monitor_at = monotonic_now
             monitor_at = _utc_now()
             try:
                 dirty = _manage_demo_positions(
@@ -5735,6 +5759,10 @@ def main() -> int:
                 logger.exception("{} position monitor failed: {}",
                                  _execution_label(execution, state), type(exc).__name__)
                 dirty = True
+            finally:
+                # A slow sync must not immediately schedule another slow sync
+                # for every completed public request in the same batch.
+                last_position_monitor_at = time.monotonic()
             if dirty:
                 state.record_equity(_utc_now())
                 checkpoint.try_save()

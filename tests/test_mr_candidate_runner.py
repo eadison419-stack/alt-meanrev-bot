@@ -1920,6 +1920,63 @@ def test_demo_close_pnl_accepts_finite_numeric_strings(side, expected):
     assert runner._demo_close_values(execution, state, position, fill, now)[-1] == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("proof", ["stop", "external", None])
+def test_flat_stop_close_recovery_survives_missing_strategy_order(proof):
+    from ccxt import OrderNotFound
+    _, state, symbol, _, now = _short_exit_fixture(is_demo=True)
+    state.exchange_orders_by_symbol[symbol]["close_attempt"] = {"reason": "short_structure_invalid"}
+    class Execution:
+        def sync_snapshot(self): return {"positions": {}}
+        def close(self, *args, **kwargs): raise OrderNotFound("offline")
+        def funding_fee(self, *args): return 0
+        def resolve_protective_stop_algo_fill(self, *args):
+            return ({"quantity": 1, "average": 102, "closed_at": now.isoformat(), "exit_fee": 0,
+                     "order_id": "stop-fill", "algo_id": "old-stop"} if proof == "stop" else None)
+        def resolve_exchange_flat_close_fill(self, *args):
+            return ({"quantity": 1, "average": 102, "closed_at": now.isoformat(), "exit_fee": 0,
+                     "order_ids": ["external-close"]} if proof == "external" else None)
+    state.entry_costs[symbol] = {"entry_fee": 0}
+    verified = proof is not None
+    assert runner._demo_sync_stopped(Execution(), state, now) is verified
+    assert (symbol not in state.portfolio.positions) is verified
+    closes = [e for e in state.events if e.get("action") == "CLOSE"]
+    assert len(closes) == int(verified)
+    if proof:
+        assert closes[0]["reason"] == ("protective_stop_exchange_algo" if proof == "stop"
+                                       else "external_close_exchange_trades_verified")
+
+
+@pytest.mark.parametrize("feature", ["structure", "regime_fade"])
+def test_candidate_exit_switches_disable_their_hourly_exit(feature):
+    settings, state, symbol, frame, now = _short_exit_fixture()
+    regimes = {}
+    if feature == "structure":
+        settings.exits.structure_invalid_enabled = False
+        state.exit_management_by_symbol[symbol]["structure_high"] = 97
+    else:
+        settings.exits.regime_fade_enabled = False
+        state.portfolio.positions[symbol] = replace(state.portfolio.positions[symbol], regime=Regime.HIGH.value)
+        frame.loc[frame.index[-1], ["open", "high", "low", "close"]] = [100, 101, 99, 100]
+        regimes[symbol] = pd.DataFrame({"regime": [Regime.SIDEWAYS]}, index=[frame.index[-1]])
+    runner._evaluate_exits(state, None, False, {symbol: frame}, regimes, settings, 0, 0, now)
+    assert symbol in state.portfolio.positions
+    assert not [e for e in state.events if e.get("action") == "CLOSE"]
+
+
+def test_structure_switch_also_disables_fresh_quote_exit(monkeypatch):
+    settings, state, symbol, _, now = _short_exit_fixture(is_demo=True)
+    settings.exits.structure_invalid_enabled = False
+    state.exit_management_by_symbol[symbol]["structure_high"] = 97
+    state.exchange_snapshot = {"at": now.isoformat()}
+    monkeypatch.setattr(runner, "_utc_now", lambda: now)
+    public = SimpleNamespace(markets={symbol: {}}, fetch_ticker=lambda _: {
+        "last": 100, "timestamp": int(now.timestamp() * 1000)})
+    execution = SimpleNamespace(exchange=SimpleNamespace(price_to_precision=lambda _, p: str(p)),
+        close=lambda *args, **kwargs: pytest.fail("disabled structure exit must not close"))
+    runner._manage_demo_positions(public, execution, state, settings, now, 0, 0)
+    assert symbol in state.portfolio.positions
+
+
 def test_demo_candidate_sync_records_verified_protective_stop_fill():
     symbol = "APR/USDT:USDT"
     opened_at = datetime(2026, 10, 26, 3, tzinfo=timezone.utc)

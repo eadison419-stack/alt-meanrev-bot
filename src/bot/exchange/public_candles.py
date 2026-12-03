@@ -1,6 +1,6 @@
 """Bounded parallel public candle reads with one unauthenticated client per thread."""
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import threading
 
 import ccxt
@@ -48,15 +48,22 @@ class CandleBatchReader:
         result = {}
         fatal = None
         # Results remain keyed by identity; strategy evaluation retains original order.
-        for future in as_completed(pending):
-            request = pending[future]
-            try:
-                result[request] = future.result()
-            except Exception as exc:
-                result[request] = exc
-                if isinstance(exc, (ccxt.RateLimitExceeded, ccxt.DDoSProtection, ccxt.AuthenticationError)):
-                    fatal = fatal or exc
-            if monitor is not None:
+        while pending:
+            done, _ = wait(pending, timeout=.25, return_when=FIRST_COMPLETED)
+            for future in done:
+                request = pending.pop(future)
+                try:
+                    result[request] = future.result()
+                except Exception as exc:
+                    result[request] = exc
+                    if isinstance(exc, (ccxt.RateLimitExceeded, ccxt.DDoSProtection, ccxt.AuthenticationError)):
+                        fatal = fatal or exc
+            if self.now() >= deadline:
+                for future, request in pending.items():
+                    future.cancel()
+                    result[request] = ccxt.RequestTimeout("public_candle_read_deadline")
+                pending.clear()
+            if monitor is not None and pending and fatal is None:
                 monitor()
         if fatal is not None:
             fatal.mr_phase, fatal.mr_endpoint = "public_candles", "public"
